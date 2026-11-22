@@ -27,13 +27,20 @@ BRAIN_FILES = (
     "server.py",
     "client.py",
     "keep.py",
+    "keep_tunnel.py",
     "seed.py",
     "sync_cursorrules.py",
     "brain.service",
     "openclaw-brain.md",
     "deploy_vps.py",
+    "migrate_primary_vps.py",
     "vectors.py",
     "fetch_embed.py",
+    "session_case.py",
+    "SESSION_CASE_SPEC.md",
+    "README.md",
+    "xerj_sidecar.py",
+    "xerj-sidecar.md",
 )
 SECRET_RE = re.compile(
     r"ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9]{10,}|"
@@ -318,11 +325,29 @@ def fetch_primary_db_from_vps():
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     client.connect(
         host, port=port, username=user, password=password,
-        timeout=45, allow_agent=False, look_for_keys=False,
+        timeout=30, banner_timeout=30, auth_timeout=30,
+        allow_agent=False, look_for_keys=False,
     )
     try:
+        # Prefer remote sqlite backup so we never copy a live-wal half file.
+        tmp_remote = "/tmp/brain-sync-%s.db" % os.getpid()
+        cmd = (
+            "python3 -c \"import sqlite3; "
+            "s=sqlite3.connect('%s'); d=sqlite3.connect('%s'); "
+            "s.backup(d); d.close(); s.close()\" && ls -l %s"
+            % (remote_db, tmp_remote, tmp_remote)
+        )
+        stdin, stdout, stderr = client.exec_command(cmd, timeout=120)
+        exit_status = stdout.channel.recv_exit_status()
+        if exit_status != 0:
+            err = stderr.read().decode("utf-8", "replace")
+            raise RuntimeError("remote sqlite backup failed: " + err)
         sftp = client.open_sftp()
-        sftp.get(remote_db, local_db)
+        sftp.get(tmp_remote, local_db)
+        try:
+            sftp.remove(tmp_remote)
+        except IOError:
+            pass
         sftp.close()
     finally:
         client.close()
@@ -330,19 +355,91 @@ def fetch_primary_db_from_vps():
     return True
 
 
-def push():
+def local_db_ok():
+    path = os.path.join(BRAIN, "data", "brain.db")
+    if not os.path.isfile(path):
+        return False
+    try:
+        uri = "file:%s?mode=ro" % path.replace("\\", "/")
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            return n > 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def fetch_primary_db_from_vps_timed(seconds=90):
+    """Hard-cap VPS fetch so push cannot hang forever on bad SSH/SFTP."""
+    import threading
+
+    box = {"ok": False, "err": None}
+
+    def worker():
+        try:
+            box["ok"] = bool(fetch_primary_db_from_vps())
+        except Exception as exc:
+            box["err"] = exc
+            box["ok"] = False
+
+    thread = threading.Thread(target=worker)
+    thread.daemon = True
+    thread.start()
+    thread.join(max(15, int(seconds)))
+    if thread.is_alive():
+        log("VPS db fetch timed out after %ss" % seconds)
+        return False
+    if box["err"] is not None:
+        log("VPS db fetch error: %s" % box["err"])
+        return False
+    return box["ok"]
+
+
+def export_code_only():
+    """Update brain/*.py/md in the repo without refreshing brain.db (SFTP may hang)."""
     ensure_repo()
+    brain_out = os.path.join(REPO, "brain")
+    if not os.path.isdir(brain_out):
+        os.makedirs(brain_out)
+    for name in BRAIN_FILES:
+        src = os.path.join(BRAIN, name)
+        if os.path.isfile(src):
+            copy_file(src, os.path.join(brain_out, name))
+            log("code-only copied " + name)
+    # Keep existing repo brain.db; do not invent a half-downloaded local copy.
+    write_readme()
+    write_gitignore()
+
+
+def push(skip_fetch=False, code_only=False):
+    ensure_repo()
+    if code_only:
+        log("code-only push: brain sources only, leaving repo brain.db unchanged")
+        export_code_only()
+        scan_secrets()
+        commit_and_push()
+        return
     # 单脑在 VPS：没有拉到主库就禁止用本机旧 db 顶上去
     primary_remote = (
         os.environ.get("BRAIN_PRIMARY", "remote").strip().lower() in ("remote", "vps")
         or os.path.isfile(os.path.join(BRAIN, "data", "vps_tunnel.env"))
     )
-    fetched = fetch_primary_db_from_vps()
-    if primary_remote and not fetched:
-        raise RuntimeError(
-            "refuse push: primary brain is on VPS but failed to fetch brain.db "
-            "(check data/vps_tunnel.env and SSH)"
-        )
+    if skip_fetch:
+        if not local_db_ok():
+            raise RuntimeError(
+                "refuse --skip-fetch: local data/brain.db missing or unreadable"
+            )
+        log("skip VPS db fetch (--skip-fetch); bundling local healthy brain.db")
+    else:
+        fetched = fetch_primary_db_from_vps_timed(90)
+        if primary_remote and not fetched:
+            raise RuntimeError(
+                "refuse push: primary brain is on VPS but failed to fetch brain.db "
+                "(check data/vps_tunnel.env and SSH); "
+                "for sources only: python sync_cursorrules.py push --code-only"
+            )
     export_bundle()
     scan_secrets()
     commit_and_push()
@@ -494,13 +591,19 @@ def ensure_daily_task():
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "push"
+    args = sys.argv[1:]
+    cmd = args[0] if args else "push"
     if cmd == "push":
-        push()
+        push(
+            skip_fetch=("--skip-fetch" in args),
+            code_only=("--code-only" in args),
+        )
     elif cmd == "pull":
         pull()
     else:
-        sys.stderr.write("usage: sync_cursorrules.py pull|push\n")
+        sys.stderr.write(
+            "usage: sync_cursorrules.py pull|push [--skip-fetch|--code-only]\n"
+        )
         return 2
     return 0
 

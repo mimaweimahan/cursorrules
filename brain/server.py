@@ -698,6 +698,32 @@ def bump_skill(conn, name):
     conn.commit()
 
 
+def export_memories(conn, after_id=0, limit=200, kind=None):
+    """Read-only page of memories for sidecar indexers. Does not bump salience."""
+    limit = max(1, min(int(limit), 500))
+    after_id = max(0, int(after_id or 0))
+    kind = (kind or "").strip() or None
+    if kind:
+        rows = conn.execute(
+            "SELECT * FROM memories WHERE id>? AND kind=? ORDER BY id ASC LIMIT ?",
+            (after_id, kind, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM memories WHERE id>? ORDER BY id ASC LIMIT ?",
+            (after_id, limit),
+        ).fetchall()
+    items = [row_mem(r) for r in rows]
+    next_after = items[-1]["id"] if items else after_id
+    total = conn.execute("SELECT COUNT(*) AS c FROM memories").fetchone()["c"]
+    return {
+        "items": items,
+        "next_after": next_after,
+        "done": len(items) < limit,
+        "total": total,
+    }
+
+
 def context_pack(conn, task, limit=6):
     memories = recall(conn, task, limit=limit)
     if not memories:
@@ -785,6 +811,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/v1/skills":
                 rows = conn.execute("SELECT * FROM skills ORDER BY success_count DESC").fetchall()
                 return self._send(200, {"items": [dict(r) for r in rows]})
+            if path == "/v1/export":
+                pack = export_memories(
+                    conn,
+                    after_id=(qs.get("after") or ["0"])[0],
+                    limit=(qs.get("limit") or ["200"])[0],
+                    kind=(qs.get("kind") or [None])[0] or None,
+                )
+                return self._send(200, pack)
             return self._send(404, {"error": "not found"})
         finally:
             conn.close()

@@ -19,7 +19,101 @@ except ImportError:
 
 DEFAULT_URL = os.environ.get("BRAIN_URL", "http://127.0.0.1:18099")
 TOKEN = os.environ.get("BRAIN_TOKEN", "").strip()
+# Optional XERJ sidecar (ES-compatible). Empty / BRAIN_XERJ=0 => identical to pre-sidecar.
+XERJ_URL = os.environ.get("BRAIN_XERJ_URL", "").strip()
+XERJ_PREFIX = os.environ.get("BRAIN_XERJ_PREFIX", "brain").strip() or "brain"
 _START_TRIED = False
+
+
+def xerj_enabled(explicit=None):
+    """Sidecar on only when BRAIN_XERJ_URL is set and BRAIN_XERJ is not 0/false/off."""
+    if os.environ.get("BRAIN_XERJ", "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    url = (explicit if explicit is not None else XERJ_URL) or ""
+    return bool(url.strip())
+
+
+def xerj_search_hits(query, limit=5, xerj_url=None, prefix=None):
+    """Query open-source XERJ ES API. Failures return [] (brain context still wins)."""
+    base = (xerj_url or XERJ_URL).rstrip("/")
+    if not base:
+        return []
+    pref = (prefix or XERJ_PREFIX).strip() or "brain"
+    index = "%s-*" % pref
+    body = {
+        "size": max(1, min(int(limit), 20)),
+        "query": {
+            "multi_match": {
+                "query": query,
+                "fields": ["title^2", "body", "text", "content", "kind", "tags"],
+            }
+        },
+        "_source": ["title", "body", "text", "kind", "source", "id", "ax_path"],
+        "fields": ["_passage"],
+    }
+    url = base + "/%s/_search" % index
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = Request(url, data=data, headers={
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    })
+    try:
+        req.get_method = lambda: "POST"
+        resp = urlopen(req, timeout=8)
+        try:
+            pack = json.loads(resp.read().decode("utf-8"))
+        finally:
+            resp.close()
+    except (HTTPError, URLError, ValueError, OSError):
+        return []
+    hits = (((pack or {}).get("hits") or {}).get("hits")) or []
+    out = []
+    for hit in hits:
+        src = hit.get("_source") or {}
+        title = src.get("title") or src.get("ax_path") or hit.get("_id") or "?"
+        body_txt = src.get("body") or src.get("text") or ""
+        passage = ""
+        fields = hit.get("fields") or {}
+        try:
+            if fields.get("_passage"):
+                passage = fields["_passage"][0].get("text") or ""
+        except (IndexError, AttributeError, TypeError, KeyError):
+            passage = ""
+        snippet = (passage or body_txt or "")[:220]
+        out.append({
+            "kind": src.get("kind") or "xerj",
+            "title": title,
+            "snippet": snippet,
+            "id": src.get("id") or hit.get("_id"),
+        })
+    return out
+
+
+def merge_context_text(brain_text, task, xerj_hits, brain_memories=None):
+    """Append XERJ-only hits; never auto-write to main brain."""
+    brain_memories = brain_memories or []
+    seen = set()
+    for mem in brain_memories:
+        seen.add((mem.get("title") or "").strip())
+        seen.add(str(mem.get("id") or ""))
+    lines = [brain_text.rstrip()]
+    extra = []
+    for hit in xerj_hits:
+        title = (hit.get("title") or "").strip()
+        mid = str(hit.get("id") or "")
+        if title and title in seen:
+            continue
+        if mid and mid in seen:
+            continue
+        if title:
+            seen.add(title)
+        extra.append("- [%s] %s — %s" % (hit.get("kind") or "xerj", title, hit.get("snippet") or ""))
+    if extra:
+        lines.append("XERJ 扩召回（侧车，非主库；长尾可手工 remember，默认不自动写入）:")
+        lines.extend(extra)
+        if os.environ.get("BRAIN_XERJ_AUTO_REMEMBER", "").strip().lower() in ("1", "true", "yes"):
+            lines.append("（BRAIN_XERJ_AUTO_REMEMBER 已开，但仍未自动写入；请显式 client.py remember）")
+    return "\n".join(lines) + "\n"
 
 
 def _health_once():
@@ -144,7 +238,18 @@ def cmd_recall(args):
 
 def cmd_context(args):
     pack = request("GET", "/v1/context", query={"task": args.task, "limit": str(args.limit)})
-    sys.stdout.write(pack.get("text", "") + "\n")
+    text = pack.get("text", "")
+    xerj_url = (getattr(args, "xerj_url", None) or "").strip() or XERJ_URL
+    if xerj_enabled(xerj_url):
+        hits = xerj_search_hits(
+            args.task,
+            limit=getattr(args, "xerj_limit", 5) or 5,
+            xerj_url=xerj_url,
+            prefix=getattr(args, "xerj_prefix", None) or XERJ_PREFIX,
+        )
+        if hits:
+            text = merge_context_text(text, args.task, hits, pack.get("memories") or [])
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
 def cmd_route(args):
@@ -194,6 +299,13 @@ def main():
     p_ctx = sub.add_parser("context")
     p_ctx.add_argument("--task", required=True)
     p_ctx.add_argument("--limit", type=int, default=6)
+    p_ctx.add_argument(
+        "--xerj-url",
+        default="",
+        help="Optional XERJ ES URL; overrides BRAIN_XERJ_URL for this call",
+    )
+    p_ctx.add_argument("--xerj-limit", type=int, default=5)
+    p_ctx.add_argument("--xerj-prefix", default="", help="Index prefix (default BRAIN_XERJ_PREFIX/brain)")
 
     p_route = sub.add_parser("route")
     p_route.add_argument("intent")

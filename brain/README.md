@@ -1,0 +1,55 @@
+# 永久大脑（最小可用）
+
+记忆放 SQLite，服务放 VPS，Cursor / OpenClaw 只是手和脚。删软件不等于删脑子。
+
+## 本机先跑通
+
+```powershell
+python C:\benji\brain\seed.py
+python C:\benji\brain\server.py
+```
+
+另开一个终端：
+
+```powershell
+python C:\benji\brain\client.py health
+python C:\benji\brain\client.py context --task "Cursor 上下文不够"
+python C:\benji\brain\client.py remember --kind decision --title "示例" --body "可复用的结论" --source "手工"
+python C:\benji\brain\client.py route "改 admin_panel 接口"
+```
+
+## 接到 VPS（关电脑也不丢）
+
+```powershell
+$env:VPS_SSH_PASSWORD='你的密码'
+python C:\benji\brain\deploy_vps.py
+```
+
+然后把 `openclaw-brain.md` 里的段落贴进 VPS 工作区 `AGENTS.md`。
+
+本机 Cursor 访问 VPS 大脑（与现有 18080 隧道同类）：
+
+```powershell
+ssh -p 22456 -L 18099:127.0.0.1:18099 root@72.62.244.212
+```
+
+每日备份（VPS 已装 crontab 23:50 CST）：`/opt/brain/scripts/daily_backup.sh`  
+→ `/var/lib/brain/backups/brain-YYYY-MM-DD.db`（留 14 天）。主库只在 VPS，各端写入都汇到这里。  
+GitHub `cursorrules` 仍可由本机 `BenjiBrainSync` 23:50 先拉 VPS 主库再 push；VPS 直推需把 `/root/.ssh/brain_github_deploy.pub` 加为仓库 Deploy key。
+
+## XERJ 检索侧车（可选）
+
+增强召回、不换主库。细节见 [`xerj-sidecar.md`](./xerj-sidecar.md)。
+
+```powershell
+python C:\benji\brain\xerj_sidecar.py bringup --with-transcripts   # 导出+起节点(:9200)+索引
+$env:BRAIN_XERJ_URL='http://127.0.0.1:9200'   # 关掉：去掉该变量或 BRAIN_XERJ=0
+python C:\benji\brain\client.py context --task "示例"
+```
+
+## 不要做的
+
+- 不要把 API Key、密码写进 remember
+- 不要指望对话自动微调模型；进化靠记忆 + 技能 success 计数
+- 不要把大脑绑在 Cursor AppData
+- 不要用 XERJ / 本机 sqlite 当第二写入口；写只走 `client.py remember` / hooks / SessionCase → VPS `brain.db`
