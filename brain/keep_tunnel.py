@@ -259,7 +259,7 @@ def ensure_task():
     xml = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>SSH tunnel 127.0.0.1:18099 to VPS primary brain. Restarts if watcher exits.</Description>
+    <Description>SSH tunnel brain:18099 + Hindsight:8888/9999 to VPS. Restarts if watcher exits.</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

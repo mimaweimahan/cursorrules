@@ -42,9 +42,21 @@ GitHub `cursorrules` 仍可由本机 `BenjiBrainSync` 23:50 先拉 VPS 主库再
 增强召回、不换主库。细节见 [`xerj-sidecar.md`](./xerj-sidecar.md)。
 
 ```powershell
-python C:\benji\brain\xerj_sidecar.py bringup --with-transcripts   # 导出+起节点(:9200)+索引
-$env:BRAIN_XERJ_URL='http://127.0.0.1:9200'   # 关掉：去掉该变量或 BRAIN_XERJ=0
+python C:\benji\brain\ensure_keepers.py
+python C:\benji\brain\xerj_sidecar.py bringup --with-transcripts
 python C:\benji\brain\client.py context --task "示例"
+```
+
+## Hindsight 记忆增强层（可选）
+
+retain/recall 学习型记忆，不换主库。**跑在 VPS 72.62**（Ollama），本机只经隧道 `:8888`，禁止本机 Docker。细节见 [`hindsight-sidecar.md`](./hindsight-sidecar.md)。
+
+```powershell
+python C:\benji\brain\deploy_hindsight_vps.py   # 或 hindsight_sidecar.py up
+python C:\benji\brain\hindsight_sidecar.py status
+python C:\benji\brain\hindsight_sidecar.py sync --limit 200
+python C:\benji\brain\ensure_keepers.py
+# 可选：$env:BRAIN_HINDSIGHT_MIRROR='1'
 ```
 
 ## 不要做的
@@ -52,4 +64,4 @@ python C:\benji\brain\client.py context --task "示例"
 - 不要把 API Key、密码写进 remember
 - 不要指望对话自动微调模型；进化靠记忆 + 技能 success 计数
 - 不要把大脑绑在 Cursor AppData
-- 不要用 XERJ / 本机 sqlite 当第二写入口；写只走 `client.py remember` / hooks / SessionCase → VPS `brain.db`
+- 不要用 XERJ / Hindsight / 本机 sqlite 当第二写入口；写只走 `client.py remember` / hooks / SessionCase → VPS `brain.db`

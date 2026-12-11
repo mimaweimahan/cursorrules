@@ -41,6 +41,13 @@ BRAIN_FILES = (
     "README.md",
     "xerj_sidecar.py",
     "xerj-sidecar.md",
+    "keep_xerj.py",
+    "ensure_keepers.py",
+    "hindsight_sidecar.py",
+    "hindsight-sidecar.md",
+    "keep_hindsight.py",
+    "deploy_hindsight_vps.py",
+    "tunnel_to_primary.py",
 )
 SECRET_RE = re.compile(
     r"ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9]{10,}|"

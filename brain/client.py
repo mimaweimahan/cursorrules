@@ -19,9 +19,36 @@ except ImportError:
 
 DEFAULT_URL = os.environ.get("BRAIN_URL", "http://127.0.0.1:18099")
 TOKEN = os.environ.get("BRAIN_TOKEN", "").strip()
+
+
+def _load_sidecar_env_file(name):
+    """keep_*.py / *_sidecar.py write data/*.env so reboot still enables expand."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", name)
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip("'").strip('"')
+                if key and key not in os.environ:
+                    os.environ[key] = val
+    except (IOError, OSError):
+        pass
+
+
+_load_sidecar_env_file("xerj_sidecar.env")
+_load_sidecar_env_file("hindsight_sidecar.env")
 # Optional XERJ sidecar (ES-compatible). Empty / BRAIN_XERJ=0 => identical to pre-sidecar.
 XERJ_URL = os.environ.get("BRAIN_XERJ_URL", "").strip()
 XERJ_PREFIX = os.environ.get("BRAIN_XERJ_PREFIX", "brain").strip() or "brain"
+# Optional Hindsight agent-memory sidecar. Empty / BRAIN_HINDSIGHT=0 => off.
+HINDSIGHT_URL = os.environ.get("BRAIN_HINDSIGHT_URL", "").strip()
+HINDSIGHT_BANK = os.environ.get("BRAIN_HINDSIGHT_BANK", "benji-brain").strip() or "benji-brain"
 _START_TRIED = False
 
 
@@ -89,8 +116,15 @@ def xerj_search_hits(query, limit=5, xerj_url=None, prefix=None):
     return out
 
 
-def merge_context_text(brain_text, task, xerj_hits, brain_memories=None):
-    """Append XERJ-only hits; never auto-write to main brain."""
+def hindsight_enabled(explicit=None):
+    if os.environ.get("BRAIN_HINDSIGHT", "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    url = (explicit if explicit is not None else HINDSIGHT_URL) or ""
+    return bool(url.strip())
+
+
+def merge_sidecar_hits(brain_text, hits, brain_memories=None, section_title="扩召回"):
+    """Append sidecar hits; never auto-write to main brain."""
     brain_memories = brain_memories or []
     seen = set()
     for mem in brain_memories:
@@ -98,7 +132,7 @@ def merge_context_text(brain_text, task, xerj_hits, brain_memories=None):
         seen.add(str(mem.get("id") or ""))
     lines = [brain_text.rstrip()]
     extra = []
-    for hit in xerj_hits:
+    for hit in hits or []:
         title = (hit.get("title") or "").strip()
         mid = str(hit.get("id") or "")
         if title and title in seen:
@@ -107,13 +141,48 @@ def merge_context_text(brain_text, task, xerj_hits, brain_memories=None):
             continue
         if title:
             seen.add(title)
-        extra.append("- [%s] %s — %s" % (hit.get("kind") or "xerj", title, hit.get("snippet") or ""))
+        extra.append(
+            "- [%s] %s — %s"
+            % (hit.get("kind") or "sidecar", title, hit.get("snippet") or "")
+        )
     if extra:
-        lines.append("XERJ 扩召回（侧车，非主库；长尾可手工 remember，默认不自动写入）:")
+        lines.append("%s（侧车，非主库；默认不自动写入主脑）:" % section_title)
         lines.extend(extra)
-        if os.environ.get("BRAIN_XERJ_AUTO_REMEMBER", "").strip().lower() in ("1", "true", "yes"):
-            lines.append("（BRAIN_XERJ_AUTO_REMEMBER 已开，但仍未自动写入；请显式 client.py remember）")
     return "\n".join(lines) + "\n"
+
+
+def merge_context_text(brain_text, task, xerj_hits, brain_memories=None):
+    """Append XERJ-only hits; never auto-write to main brain."""
+    text = merge_sidecar_hits(
+        brain_text, xerj_hits, brain_memories, section_title="XERJ 扩召回"
+    )
+    if os.environ.get("BRAIN_XERJ_AUTO_REMEMBER", "").strip().lower() in ("1", "true", "yes"):
+        if "XERJ 扩召回" in text:
+            text = text.rstrip() + "\n（BRAIN_XERJ_AUTO_REMEMBER 已开，但仍未自动写入；请显式 client.py remember）\n"
+    return text
+
+
+def maybe_mirror_hindsight(title, body, kind="", source=""):
+    """Optional retain into Hindsight after brain remember. Off by default."""
+    if os.environ.get("BRAIN_HINDSIGHT_MIRROR", "").strip().lower() not in (
+        "1", "true", "yes", "on",
+    ):
+        return
+    if not hindsight_enabled():
+        return
+    try:
+        import hindsight_sidecar as hs
+
+        content = "%s\n%s" % (title or "", body or "")
+        hs.retain(
+            content.strip(),
+            context="kind=%s source=%s" % (kind or "", source or ""),
+            base_url=HINDSIGHT_URL,
+            bank_id=HINDSIGHT_BANK,
+            metadata={"kind": kind, "source": source, "mirrored_from": "brain"},
+        )
+    except Exception as exc:
+        sys.stderr.write("hindsight mirror skip: %s\n" % exc)
 
 
 def _health_once():
@@ -226,7 +295,11 @@ def cmd_remember(args):
         "tags": args.tags or "",
         "salience": args.salience,
     }
-    print(json.dumps(request("POST", "/v1/remember", body=payload), ensure_ascii=False, indent=2))
+    saved = request("POST", "/v1/remember", body=payload)
+    print(json.dumps(saved, ensure_ascii=False, indent=2))
+    maybe_mirror_hindsight(
+        args.title, args.body, kind=args.kind, source=args.source or ""
+    )
 
 
 def cmd_recall(args):
@@ -239,6 +312,7 @@ def cmd_recall(args):
 def cmd_context(args):
     pack = request("GET", "/v1/context", query={"task": args.task, "limit": str(args.limit)})
     text = pack.get("text", "")
+    memories = pack.get("memories") or []
     xerj_url = (getattr(args, "xerj_url", None) or "").strip() or XERJ_URL
     if xerj_enabled(xerj_url):
         hits = xerj_search_hits(
@@ -248,7 +322,25 @@ def cmd_context(args):
             prefix=getattr(args, "xerj_prefix", None) or XERJ_PREFIX,
         )
         if hits:
-            text = merge_context_text(text, args.task, hits, pack.get("memories") or [])
+            text = merge_context_text(text, args.task, hits, memories)
+    hs_url = (getattr(args, "hindsight_url", None) or "").strip() or HINDSIGHT_URL
+    if hindsight_enabled(hs_url):
+        try:
+            import hindsight_sidecar as hs
+
+            hs_hits = hs.recall_hits(
+                args.task,
+                limit=getattr(args, "hindsight_limit", 5) or 5,
+                base_url=hs_url,
+                bank_id=getattr(args, "hindsight_bank", None) or HINDSIGHT_BANK,
+                budget=getattr(args, "hindsight_budget", None) or "low",
+            )
+            if hs_hits:
+                text = merge_sidecar_hits(
+                    text, hs_hits, memories, section_title="Hindsight 扩召回"
+                )
+        except Exception as exc:
+            sys.stderr.write("hindsight recall skip: %s\n" % exc)
     sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
@@ -306,6 +398,14 @@ def main():
     )
     p_ctx.add_argument("--xerj-limit", type=int, default=5)
     p_ctx.add_argument("--xerj-prefix", default="", help="Index prefix (default BRAIN_XERJ_PREFIX/brain)")
+    p_ctx.add_argument(
+        "--hindsight-url",
+        default="",
+        help="Optional Hindsight API URL; overrides BRAIN_HINDSIGHT_URL",
+    )
+    p_ctx.add_argument("--hindsight-limit", type=int, default=5)
+    p_ctx.add_argument("--hindsight-bank", default="", help="Bank id (default benji-brain)")
+    p_ctx.add_argument("--hindsight-budget", default="low", choices=["low", "mid", "high"])
 
     p_route = sub.add_parser("route")
     p_route.add_argument("intent")
