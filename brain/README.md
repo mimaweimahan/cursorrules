@@ -2,6 +2,8 @@
 
 记忆放 SQLite，服务放 VPS，Cursor / OpenClaw 只是手和脚。删软件不等于删脑子。
 
+**换电脑 / 换 VPS 复刻：** 先看 [`RECREATE.md`](./RECREATE.md)（现网已装清单 + 按序安装步骤）。
+
 ## 本机先跑通
 
 ```powershell

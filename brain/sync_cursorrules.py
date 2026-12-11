@@ -48,6 +48,7 @@ BRAIN_FILES = (
     "keep_hindsight.py",
     "deploy_hindsight_vps.py",
     "tunnel_to_primary.py",
+    "RECREATE.md",
 )
 SECRET_RE = re.compile(
     r"ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9]{10,}|"

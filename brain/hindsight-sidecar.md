@@ -12,6 +12,8 @@
 
 源码：https://github.com/hindsightai/hindsight（MIT）
 
+换机完整清单见 [`RECREATE.md`](./RECREATE.md)。
+
 ## 部署位置（强制 VPS，禁止本机 Docker）
 
 Hindsight **跑在 72.62**（与主脑同机）。本机 Windows 会关机，**不要**在本机起 Docker。
