@@ -32,6 +32,8 @@ DEFAULT_BRAIN = os.environ.get("BRAIN_URL", "http://127.0.0.1:18099").rstrip("/"
 DEFAULT_HS = os.environ.get("BRAIN_HINDSIGHT_URL", "http://127.0.0.1:8888").rstrip("/")
 BANK_ID = os.environ.get("BRAIN_HINDSIGHT_BANK", "benji-brain").strip() or "benji-brain"
 ENV_FILE = os.path.join(ROOT, "data", "hindsight_sidecar.env")
+SYNC_STATE_FILE = os.path.join(ROOT, "data", "hindsight_sync_state.json")
+HIGH_SIGNAL_KINDS = ("decision", "pitfall", "common_sense", "skill", "fact", "preference")
 DOCKER_IMAGE = os.environ.get(
     "BRAIN_HINDSIGHT_IMAGE", "images.hindsight.ai/hindsight:latest"
 )
@@ -62,7 +64,7 @@ def _http_json(method, url, body=None, timeout=30, headers=None):
         resp.close()
 
 
-def write_env_file(base_url, bank_id=None):
+def write_env_file(base_url, bank_id=None, mirror="1"):
     folder = os.path.dirname(ENV_FILE)
     if not os.path.isdir(folder):
         os.makedirs(folder)
@@ -71,7 +73,8 @@ def write_env_file(base_url, bank_id=None):
         "# written by hindsight_sidecar.py — do not commit secrets\n"
         "BRAIN_HINDSIGHT_URL=%s\n"
         "BRAIN_HINDSIGHT_BANK=%s\n"
-        % (base_url.rstrip("/"), bank)
+        "BRAIN_HINDSIGHT_MIRROR=%s\n"
+        % (base_url.rstrip("/"), bank, mirror)
     )
     with open(ENV_FILE, "w", encoding="utf-8") as handle:
         handle.write(body)
@@ -121,7 +124,7 @@ def ensure_bank(base_url=None, bank_id=None):
     return {"ok": False, "detail": last, "hint": "bank may auto-create on first retain"}
 
 
-def retain(content, context="", base_url=None, bank_id=None, document_id=None, metadata=None):
+def retain(content, context="", base_url=None, bank_id=None, document_id=None, metadata=None, async_mode=False):
     base = (base_url or DEFAULT_HS).rstrip("/")
     bank = bank_id or BANK_ID
     item = {"content": content}
@@ -130,9 +133,29 @@ def retain(content, context="", base_url=None, bank_id=None, document_id=None, m
     if document_id:
         item["document_id"] = document_id
     if metadata:
-        item["metadata"] = metadata
+        clean_meta = {
+            str(k): str(v)
+            for k, v in metadata.items()
+            if v is not None and str(v) != ""
+        }
+        if clean_meta:
+            item["metadata"] = clean_meta
     url = base + "/v1/default/banks/%s/memories" % bank
-    return _http_json("POST", url, body={"items": [item], "async": False}, timeout=60)
+    timeout = 12 if async_mode else 60
+    return _http_json("POST", url, body={"items": [item], "async": bool(async_mode)}, timeout=timeout)
+
+
+def reflect(query, base_url=None, bank_id=None, budget="low", max_tokens=1536):
+    base = (base_url or DEFAULT_HS).rstrip("/")
+    bank = bank_id or BANK_ID
+    url = base + "/v1/default/banks/%s/reflect" % bank
+    body = {
+        "query": query,
+        "budget": budget,
+        "max_tokens": max(256, min(int(max_tokens), 4096)),
+        "reflect_search_observations_include_entities": False,
+    }
+    return _http_json("POST", url, body=body, timeout=90)
 
 
 def recall(query, base_url=None, bank_id=None, budget="low", max_tokens=2048):
@@ -172,13 +195,38 @@ def recall_hits(query, limit=5, base_url=None, bank_id=None, budget="low"):
     return out
 
 
-def sync_from_brain(brain_url=None, base_url=None, bank_id=None, limit=200, kind=None):
-    """Pull recent memories from brain /v1/export and retain into Hindsight."""
+def _load_sync_cursor():
+    if not os.path.isfile(SYNC_STATE_FILE):
+        return 0
+    try:
+        with open(SYNC_STATE_FILE, "r", encoding="utf-8") as handle:
+            return int((json.load(handle) or {}).get("last_after_id") or 0)
+    except Exception:
+        return 0
+
+
+def _save_sync_cursor(after_id):
+    folder = os.path.dirname(SYNC_STATE_FILE)
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
+    with open(SYNC_STATE_FILE, "w", encoding="utf-8") as handle:
+        json.dump(
+            {"last_after_id": int(after_id), "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+            handle,
+            ensure_ascii=False,
+        )
+
+
+def sync_from_brain(brain_url=None, base_url=None, bank_id=None, limit=200, kind=None, incremental=True, async_mode=True):
+    """Pull memories from brain /v1/export and retain high-signal items into Hindsight."""
     brain = (brain_url or DEFAULT_BRAIN).rstrip("/")
     items = []
-    after = 0
-    while len(items) < limit:
-        page = min(50, limit - len(items))
+    start_after = _load_sync_cursor() if (incremental and not kind) else 0
+    cold_bootstrap = bool(incremental and not kind and start_after == 0)
+    after = start_after
+    last_seen = after
+    while cold_bootstrap or len(items) < limit:
+        page = 200 if cold_bootstrap else min(50, max(10, limit - len(items)))
         query = {"after": str(after), "limit": str(page)}
         if kind:
             query["kind"] = kind
@@ -190,17 +238,27 @@ def sync_from_brain(brain_url=None, base_url=None, bank_id=None, limit=200, kind
         batch = pack.get("items") or []
         if not batch:
             break
-        items.extend(batch)
+        for mem in batch:
+            last_seen = max(last_seen, int(mem.get("id") or 0))
+            if kind or (mem.get("kind") in HIGH_SIGNAL_KINDS):
+                items.append(mem)
+                if not cold_bootstrap and len(items) >= limit:
+                    break
+        if cold_bootstrap and len(items) > limit * 2:
+            items = items[-limit:]
         if pack.get("done"):
             break
         after = pack.get("next_after") or after
         if not after:
             break
+    if cold_bootstrap and len(items) > limit:
+        items = items[-limit:]
     ensure_bank(base_url=base_url, bank_id=bank_id)
     retained = 0
     errors = []
+    max_retained_id = start_after
     for mem in items:
-        content = "%s\n%s" % (mem.get("title") or "", mem.get("body") or "")
+        content = "[%s] %s\n%s" % (mem.get("kind") or "", mem.get("title") or "", (mem.get("body") or "")[:1200])
         ctx = "kind=%s source=%s" % (mem.get("kind") or "", mem.get("source") or "")
         try:
             retain(
@@ -214,16 +272,24 @@ def sync_from_brain(brain_url=None, base_url=None, bank_id=None, limit=200, kind
                     "kind": mem.get("kind"),
                     "source": mem.get("source"),
                 },
+                async_mode=async_mode,
             )
             retained += 1
+            max_retained_id = max(max_retained_id, int(mem.get("id") or 0))
         except Exception as exc:
             errors.append(str(exc)[:160])
             if len(errors) > 8:
                 break
+    new_cursor = last_seen if not errors else max_retained_id
+    if incremental and not kind and new_cursor > start_after:
+        _save_sync_cursor(new_cursor)
     return {
         "ok": retained > 0 or not items,
+        "start_after": start_after,
+        "cursor": new_cursor,
         "exported": len(items),
         "retained": retained,
+        "async": async_mode,
         "errors": errors[:5],
         "bank": bank_id or BANK_ID,
     }
@@ -319,10 +385,36 @@ def cmd_sync(args):
         bank_id=args.bank,
         limit=args.limit,
         kind=args.kind or None,
+        incremental=not getattr(args, "from_zero", False),
+        async_mode=not getattr(args, "sync_wait", False),
     )
     write_env_file(args.url, args.bank)
     print(json.dumps(pack, ensure_ascii=False, indent=2))
     return 0 if pack.get("ok") else 1
+
+
+def cmd_reflect(args):
+    pack = reflect(args.q, base_url=args.url, bank_id=args.bank, budget=args.budget)
+    text = (pack or {}).get("text") or ""
+    if args.promote and len(text.strip()) >= 30:
+        # 显式开启 --promote 时，将跨记忆归纳写回唯一主脑
+        title = ("归纳：" + args.q.strip())[:48]
+        saved = _http_json(
+            "POST",
+            args.brain_url.rstrip("/") + "/v1/remember",
+            body={
+                "kind": "common_sense",
+                "title": title,
+                "body": "Hindsight跨记忆归纳：\n" + text.strip()[:900],
+                "source": "hindsight_reflect",
+                "tags": "reflect,evo",
+                "salience": 3.0,
+            },
+            timeout=20,
+        )
+        pack["promoted_id"] = saved.get("id")
+    print(json.dumps(pack, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_ensure_bank(args):
@@ -365,8 +457,17 @@ def main():
     p_sy = sub.add_parser("sync", help="Export from brain API → retain into Hindsight")
     add_common(p_sy)
     p_sy.add_argument("--brain-url", default=DEFAULT_BRAIN)
-    p_sy.add_argument("--limit", type=int, default=200)
+    p_sy.add_argument("--limit", type=int, default=80)
     p_sy.add_argument("--kind", default="")
+    p_sy.add_argument("--from-zero", action="store_true", help="Ignore saved sync cursor")
+    p_sy.add_argument("--sync-wait", action="store_true", help="Wait synchronous LLM fact extraction")
+
+    p_rf = sub.add_parser("reflect", help="Synthesize insights across Hindsight bank")
+    add_common(p_rf)
+    p_rf.add_argument("q")
+    p_rf.add_argument("--budget", default="low", choices=["low", "mid", "high"])
+    p_rf.add_argument("--promote", action="store_true", help="Save synthesized insight back to main brain")
+    p_rf.add_argument("--brain-url", default=DEFAULT_BRAIN)
 
     args = parser.parse_args()
     code = {
@@ -376,6 +477,7 @@ def main():
         "retain": cmd_retain,
         "recall": cmd_recall,
         "sync": cmd_sync,
+        "reflect": cmd_reflect,
     }[args.cmd](args)
     return code
 

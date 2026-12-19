@@ -133,8 +133,9 @@ def main():
     "sessionStart": [{"command": "hooks/brain.sh sessionStart", "timeout": 15}],
     "beforeSubmitPrompt": [{"command": "hooks/brain.sh prompt", "timeout": 8}],
     "preToolUse": [{"command": "hooks/brain.sh preTool", "timeout": 8}],
+    "postToolUse": [{"command": "hooks/brain.sh postTool", "timeout": 10}],
     "afterAgentResponse": [{"command": "hooks/brain.sh response", "timeout": 8}],
-    "stop": [{"command": "hooks/brain.sh stop", "timeout": 20, "loop_limit": 1}]
+    "stop": [{"command": "hooks/brain.sh stop", "timeout": 25, "loop_limit": 1}]
   }
 }
 """

@@ -406,7 +406,7 @@ def fetch_primary_db_from_vps_timed(seconds=90):
 
 
 def export_code_only():
-    """Update brain/*.py/md in the repo without refreshing brain.db (SFTP may hang)."""
+    """Update brain/*.py/md + cursor hooks/rules in the repo without refreshing brain.db."""
     ensure_repo()
     brain_out = os.path.join(REPO, "brain")
     if not os.path.isdir(brain_out):
@@ -416,6 +416,16 @@ def export_code_only():
         if os.path.isfile(src):
             copy_file(src, os.path.join(brain_out, name))
             log("code-only copied " + name)
+    hooks_src = os.path.join(CURSOR_USER, "hooks")
+    if os.path.isdir(hooks_src):
+        copy_tree(hooks_src, os.path.join(REPO, "cursor", "hooks"))
+    hooks_json = os.path.join(CURSOR_USER, "hooks.json")
+    if os.path.isfile(hooks_json):
+        copy_file(hooks_json, os.path.join(REPO, "cursor", "hooks.json"))
+    copy_tree(os.path.join(CURSOR_USER, "rules"), os.path.join(REPO, "cursor", "user-rules"))
+    workspace_rules = os.path.join(r"C:\benji", ".cursor", "rules")
+    if os.path.isdir(workspace_rules):
+        copy_tree(workspace_rules, os.path.join(REPO, "cursor", "workspace-rules"))
     # Keep existing repo brain.db; do not invent a half-downloaded local copy.
     write_readme()
     write_gitignore()

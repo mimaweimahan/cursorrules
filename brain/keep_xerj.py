@@ -279,6 +279,8 @@ def main():
         child = start_xerj(xerj_bin)
         time.sleep(4)
 
+    last_sync = 0.0
+    sync_interval = int(os.environ.get("BRAIN_XERJ_SYNC_SEC", "1800"))
     while True:
         if healthy():
             misses = 0
@@ -286,7 +288,24 @@ def main():
             if child is not None and child.poll() is not None:
                 # Detached leftovers or external start; clear handle.
                 child = None
-            time.sleep(10)
+            now = time.time()
+            if now - last_sync >= sync_interval:
+                last_sync = now
+                try:
+                    sidecar = os.path.join(ROOT, "xerj_sidecar.py")
+                    if os.path.isfile(sidecar):
+                        proc = subprocess.run(
+                            [PYTHON, sidecar, "bringup", "--with-transcripts"],
+                            cwd=ROOT,
+                            capture_output=True,
+                            text=True,
+                            timeout=300,
+                            **_silent_kwargs()
+                        )
+                        log("periodic xerj sync exit=%s" % proc.returncode)
+                except Exception as exc:
+                    log("periodic xerj sync skip: %s" % exc)
+            time.sleep(15)
             continue
         misses += 1
         log("xerj down (miss %s), restart" % misses)

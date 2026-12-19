@@ -723,7 +723,7 @@ def distill_l2(case):
         "derived_from": [case_id],
     })
 
-    # Emphases → decision if hard
+    # Emphases → decision if hard (source=evo_case so repeated turns deduplicate by title)
     for emph in case.get("emphases") or []:
         if emph.get("force") in ("hard", "absolute") and emph.get("count_in_case", 0) >= 1:
             items.append({
@@ -731,7 +731,7 @@ def distill_l2(case):
                 "title": clip("约束:" + emph.get("normalized_key"), 80),
                 "body": "决策：会话中硬约束「%s」（出现%s次）。derived_from=%s" % (
                     emph.get("text"), emph.get("count_in_case"), case_id),
-                "source": "session_case:%s" % case_id,
+                "source": "evo_case",
                 "tags": "session_case,distill,emphasis",
                 "salience": 3.0,
                 "derived_from": [case_id, "emphases.%s" % emph.get("normalized_key")],
@@ -745,25 +745,13 @@ def distill_l2(case):
                 "title": clip("纠错:" + cor.get("lesson"), 80),
                 "body": "坑：%s。resolved=%s。derived_from=%s" % (
                     cor.get("lesson"), cor.get("resolved"), case_id),
-                "source": "session_case:%s" % case_id,
+                "source": "evo_case",
                 "tags": "session_case,distill,correction",
                 "salience": 3.0,
                 "derived_from": [case_id, cor.get("correction_id")],
             })
 
-    # Short common_sense from final summary if long enough and status not aborted
-    if summary and summary != "unknown" and len(summary) >= 40 and case.get("outcome", {}).get("overall") != "aborted":
-        items.append({
-            "kind": "common_sense",
-            "title": title,
-            "body": "常识：%s。derived_from=%s" % (clip(summary, 500), case_id),
-            "source": "session_case:%s" % case_id,
-            "tags": "session_case,distill",
-            "salience": 2.0,
-            "derived_from": [case_id, "answer.final_answer.summary"],
-        })
-
-    # Ensure G10
+    # Ensure G10 (summary distillation now runs via /v1/distill Ollama in publish() to avoid 500-char raw fragments)
     for it in items:
         if not it.get("derived_from"):
             raise ValueError("L2 missing derived_from: " + it.get("title"))
@@ -780,29 +768,72 @@ def save_case_file(case):
     return path
 
 
+def _mirror_to_hindsight(kind, title, body, source, mem_id):
+    if kind == "episode":
+        return
+    try:
+        if BRAIN_HOME not in sys.path:
+            sys.path.insert(0, BRAIN_HOME)
+        import client as brain_client
+
+        brain_client.maybe_mirror_hindsight(title, body, kind=kind, source=source, mem_id=mem_id)
+    except Exception:
+        pass
+
+
 def publish(case):
-    """Write L1 file + L2 to brain. Refuse if G9 failed."""
+    """Write L1 file + L2 to brain (+ Ollama smart distillation). Refuse if G9 failed."""
     gates = case.get("gates") or {}
     for r in gates.get("results") or []:
         if r.get("id") == "G9" and not r.get("ok"):
             return {"ok": False, "error": "G9 redaction failed; refuse publish"}
     path = save_case_file(case)
     items = distill_l2(case)
+    # Smart L2 distillation via main brain /v1/distill (VPS Ollama): produces topic-titled rule or skips chitchat
+    case_id = case["case_id"]
+    summary = ((case.get("answer") or {}).get("final_answer") or {}).get("summary") or ""
+    turns = ((case.get("discourse") or {}).get("turns")) or []
+    last_user = ""
+    for t in reversed(turns):
+        txt = ((t.get("user_utterance") or {}).get("text") or "").strip()
+        if txt:
+            last_user = txt
+            break
+    corr_lessons = [c.get("lesson") for c in (case.get("corrections") or []) if c.get("lesson")]
+    if last_user and summary and summary != "unknown" and len(summary) >= 40 and case.get("outcome", {}).get("overall") != "aborted":
+        try:
+            dpack = http_json("POST", "/v1/distill", body={
+                "prompt": last_user,
+                "reply": summary,
+                "corrections": corr_lessons,
+                "persist": False,
+            }, timeout=16)
+            lesson = (dpack or {}).get("lesson") if (dpack or {}).get("worth") else None
+            if lesson and lesson.get("title") and lesson.get("body"):
+                items.append({
+                    "kind": lesson["kind"],
+                    "title": clip(lesson["title"], 80),
+                    "body": "%s（derived_from=%s）" % (clip(lesson["body"], 500), case_id),
+                    "source": "evo_case",
+                    "tags": "session_case,evo_distill",
+                    "salience": float(lesson.get("salience") or 2.6),
+                    "derived_from": [case_id, "answer.final_answer.summary"],
+                })
+        except Exception:
+            pass
     written = []
     for it in items:
-        body = it["body"]
-        if it["kind"] != "episode":
-            # keep derived_from visible
-            pass
         res = http_json("POST", "/v1/remember", body={
             "kind": it["kind"],
             "title": it["title"],
-            "body": body,
+            "body": it["body"],
             "source": it["source"],
             "tags": it["tags"],
             "salience": it["salience"],
         })
-        written.append({"kind": it["kind"], "id": res.get("id"), "title": it["title"]})
+        mid = res.get("id")
+        written.append({"kind": it["kind"], "id": mid, "title": it["title"]})
+        _mirror_to_hindsight(it["kind"], it["title"], it["body"], it["source"], mid)
     return {
         "ok": True,
         "case_id": case["case_id"],

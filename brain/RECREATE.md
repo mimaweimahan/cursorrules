@@ -257,11 +257,11 @@ python C:\benji\brain\xerj_sidecar.py bringup --with-transcripts
 
 ```powershell
 python C:\benji\brain\hindsight_sidecar.py status
-# 健康则写 data\hindsight_sidecar.env → BRAIN_HINDSIGHT_URL=http://127.0.0.1:8888
-python C:\benji\brain\hindsight_sidecar.py sync --limit 200
+python C:\benji\brain\hindsight_sidecar.py sync --limit 20
+# 自动写出 data\hindsight_sidecar.env（含 BRAIN_HINDSIGHT_MIRROR=1）与增量游标 data\hindsight_sync_state.json
 ```
 
-可选：`$env:BRAIN_HINDSIGHT_MIRROR='1'` 让 `remember` 后镜像 retain（**仍不替代**主库写）。
+`BRAIN_HINDSIGHT_MIRROR=1` 默认开启：`client.py remember` 写入主脑后异步镜像高价值记忆到 Hindsight（跳过原始 `episode` 流水）；`BenjiXerjKeep` 与 `BenjiHindsightKeep` 看门狗每 30 分钟自动增量同步侧车索引。
 
 ### 3.7 每日 GitHub 备份任务
 
@@ -314,6 +314,16 @@ cd /opt/brain && BRAIN_DB=/var/lib/brain/brain.db python3 server.py dedupe      
 cd /opt/brain && BRAIN_DB=/var/lib/brain/brain.db python3 server.py dedupe --apply  # 执行
 curl -s -X POST http://127.0.0.1:18099/v1/reindex -d '{}'                            # 重建向量
 ```
+
+### 自我进化四闭环（2026-12-19 起）
+
+1. **按需精准召回（`postToolUse` 钩子）**：每轮首次调用工具时，自动取当轮用户提问执行 `client.build_full_context`（主脑 2800 字预算 + 防注入声明 + XERJ 扩召回 + Hindsight 语义扩召回），注入 `additional_context`，并记录本轮召回的 `memory_ids` 与 `skills`。
+2. **结果验真与优胜劣汰（`POST /v1/feedback` + 每日衰减）**：
+   - 被动召回未验真涨幅封顶 `3.2`；只有下一轮用户未纠错（顺畅推进）才记 `helpful`（`+0.35` 直至 `5.0`，并给命中的 `skill` 累加 `success_count`）。
+   - 若下一轮命中用户纠错词，上一轮召回记忆记 `harmful`（`-0.65`）；`harmful_count >= helpful_count + 2` 或 `salience < 0.4` 的条目自动从 `context_pack` 屏蔽。
+   - 每日懒触发 `maybe_decay`：超过 21 天未召回且无 `helpful` 背书的旧记忆温和降权 `-0.12`（保底 `1.0`）。
+3. **Ollama 结论级真蒸馏（`POST /v1/distill`）**：`session_case.py` 在回合结束时不再截取前 500 字充当假常识，而是请求 VPS 本机 `Ollama (qwen2.5:1.5b)` 判别闲聊（`worth=false` 跳过），提炼出带具体结论标题的 `pitfall / decision / common_sense`（`source="evo_case"` 支持同题覆盖进化）。
+4. **侧车常新与跨记忆反思**：`remember` 与 `evo_case` 默认异步镜像 Hindsight（`async=true`）；`keep_xerj.py` / `keep_hindsight.py` 每 30 分钟增量同步；支持 `python hindsight_sidecar.py reflect "主题" [--promote]` 跨记忆归纳。状态巡检：`python client.py evo-stats`。
 
 ## 5. 硬约束（复刻时不要踩）
 

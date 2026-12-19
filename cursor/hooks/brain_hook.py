@@ -1,5 +1,12 @@
 # -*- coding: utf-8 -*-
-"""用户级钩子：会话开始注入大脑，每轮记下原文，stop 时写入并蒸馏。失败不阻断会话。"""
+"""用户级进化钩子：
+1. sessionStart：开场注入固定抉择
+2. prompt：判别用户是否纠错上一轮 → 自动给上一轮召回记忆加/扣信用（优胜劣汰）
+3. preTool：记工具清单 + 推广角色门禁
+4. postTool：本轮首次工具调用后，按用户当轮原话自动做「主脑 + XERJ + Hindsight」三层精准注入
+5. response / stop：写 SessionCase + 调 VPS Ollama 提炼结论标题规则 + 异步镜像 Hindsight
+失败一律放行，不阻断会话。
+"""
 from __future__ import print_function
 
 import json
@@ -15,7 +22,6 @@ except ImportError:
     from urllib2 import Request, urlopen
 
 RULES = os.path.join(os.path.expanduser("~"), ".cursor", "rules")
-# 问推广时必须先读完的角色。模型不读，preToolUse 会拒绝其他工具。
 PROMO_RE = re.compile(u"推广|引流|获客|私域|收录|怎么推|找到我")
 PROMO_ROLES = (
     "growth-hacker.mdc",
@@ -32,7 +38,8 @@ EXTRA_ROLES = (
     (u"上架", "china-e-commerce-operator.mdc"),
 )
 
-BRAIN = os.environ.get("BRAIN_HOME", r"C:\benji\brain")
+DEFAULT_BRAIN_HOME = "/opt/brain" if os.name != "nt" else r"C:\benji\brain"
+BRAIN = os.environ.get("BRAIN_HOME", DEFAULT_BRAIN_HOME)
 BASE = os.environ.get("BRAIN_URL", "http://127.0.0.1:18099").rstrip("/")
 SESSION_DIR = os.path.join(BRAIN, "data", "sessions")
 CURRENT = os.path.join(SESSION_DIR, "current.txt")
@@ -40,11 +47,21 @@ SECRET_RE = re.compile(
     r"ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9]{10,}|"
     r"AKIA[0-9A-Z]{16}|BEGIN (OPENSSH |RSA )?PRIVATE KEY|Bearer\s+\S+"
 )
+QUERY_TAG_RE = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
+CORRECT_RE = re.compile(
+    u"(你没听懂|不是这样|说错了|理解错了|纠正|我的意思是|不是双脑|不是两个|搞错了|不对[，,。！!]|重来|别瞎)"
+)
 
 
 def emit(payload):
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
-    sys.stdout.write("\n")
+    raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(raw)
+        buf.flush()
+    else:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
 
 
 def log(msg):
@@ -58,7 +75,6 @@ def log(msg):
 
 
 def read_input():
-    # Cursor 传入的是 UTF-8。Windows 上 sys.stdin.read() 会按 GBK 解码，中文关键词会坏掉。
     stream = getattr(sys.stdin, "buffer", None)
     raw = stream.read() if stream is not None else sys.stdin.read().encode("utf-8", "replace")
     if not raw or not raw.strip():
@@ -121,18 +137,31 @@ def state_path(sid):
     return os.path.join(SESSION_DIR, safe + ".json")
 
 
+def _default_state(sid):
+    return {
+        "id": sid,
+        "prompts": [],
+        "responses": [],
+        "tool_calls": [],
+        "recalled_ids": [],
+        "routed_skills": [],
+        "turn_injected": False,
+        "turn_responded": False,
+        "feedback_settled": True,
+    }
+
+
 def load_state(sid):
     path = state_path(sid)
     if not os.path.isfile(path):
-        return {"id": sid, "prompts": [], "responses": [], "tool_calls": []}
+        return _default_state(sid)
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except Exception:
-        data = {"id": sid, "prompts": [], "responses": [], "tool_calls": []}
-    data.setdefault("prompts", [])
-    data.setdefault("responses", [])
-    data.setdefault("tool_calls", [])
+        data = _default_state(sid)
+    for k, v in _default_state(sid).items():
+        data.setdefault(k, v)
     return data
 
 
@@ -144,7 +173,6 @@ def save_state(state):
 
 
 def clean(text):
-    """去掉无法写入 UTF-8 的半个代理对，否则整段提问存不下来，拦截也不会生效。"""
     if not isinstance(text, str):
         return ""
     try:
@@ -152,6 +180,14 @@ def clean(text):
         return text
     except UnicodeEncodeError:
         return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def extract_query(raw):
+    raw = clean(raw)
+    m = QUERY_TAG_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    return raw.strip()
 
 
 def clip(text, limit):
@@ -164,17 +200,18 @@ def clip(text, limit):
 def on_start(payload):
     sid = session_id(payload) or "session"
     set_current(sid)
-    save_state({"id": sid, "prompts": [], "responses": [], "tool_calls": []})
+    save_state(_default_state(sid))
     text = ""
     try:
         pack = http_json("GET", "/v1/context?" + urlencode({"task": "", "limit": "4"}))
         text = pack.get("text") or ""
     except Exception as exc:
-        text = "大脑暂时连不上（%s）。有仓库就执行：python C:\\benji\\brain\\sync_cursorrules.py pull" % exc
+        text = "大脑暂时连不上（%s）。有仓库就执行：python %s pull" % (
+            exc, os.path.join(BRAIN, "sync_cursorrules.py")
+        )
     extra = (
-        "永久记忆在本机大脑。上面是已有常识。本场会话结束会自动写入，不要把密钥写进记忆。"
-        "开头若有已沉淀的抉择，直接照做，不必重新比较角色。"
-        "用户说「脑同步」时先 pull 再 push。"
+        "永久记忆在唯一主脑。本轮首次调用工具时会自动按你的任务补充 主脑+XERJ+Hindsight 三层精准召回。"
+        "本场结束自动用模型提炼规律入库，不要把密钥写进记忆。用户说「脑同步」时先 pull 再 push。"
     )
     emit({"additional_context": (text + "\n" + extra).strip()})
 
@@ -221,19 +258,44 @@ def deliver_roles(paths):
     )
 
 
+def settle_previous_turn_feedback(state, new_user_text):
+    """优胜劣汰：若上一轮注入过记忆且已回复，按用户下一句是否纠错给记忆加减信用。"""
+    if state.get("feedback_settled"):
+        return
+    mids = state.get("recalled_ids") or []
+    skills = state.get("routed_skills") or []
+    if not state.get("turn_responded") or (not mids and not skills):
+        state["feedback_settled"] = True
+        return
+    outcome = "harmful" if CORRECT_RE.search(new_user_text or "") else "helpful"
+    try:
+        res = http_json("POST", "/v1/feedback", {
+            "memory_ids": mids,
+            "outcome": outcome,
+            "skills": skills if outcome == "helpful" else [],
+        }, timeout=5)
+        log("evo_feedback: %s ids=%s updated=%s" % (outcome, mids[:6], (res or {}).get("updated")))
+    except Exception as exc:
+        log("evo_feedback skip: %s" % exc)
+    state["feedback_settled"] = True
+
+
 def on_prompt(payload):
     sid = session_id(payload) or current_id() or "session"
-    prompt = payload.get("prompt") or payload.get("text") or ""
-    if isinstance(prompt, str) and prompt.strip():
+    raw_prompt = payload.get("prompt") or payload.get("text") or ""
+    q_text = extract_query(raw_prompt)
+    if q_text:
         state = load_state(sid)
-        state["prompts"].append(clip(prompt, 1500))
+        if not q_text.startswith(FOLLOWUP_MARK):
+            settle_previous_turn_feedback(state, q_text)
+        state["prompts"].append(clip(q_text, 1500))
         state["prompts"] = state["prompts"][-30:]
-        text = clean(prompt).strip()
-        # 补句里夹着角色全文，会再次命中推广关键词。先认标记，避免把拦截又装回去。
-        if text.startswith(FOLLOWUP_MARK):
-            pass
-        else:
-            roles = promo_roles(text)
+        state["turn_injected"] = False
+        state["turn_responded"] = False
+        state["recalled_ids"] = []
+        state["routed_skills"] = []
+        if not q_text.startswith(FOLLOWUP_MARK):
+            roles = promo_roles(q_text)
             if roles:
                 state["pending_roles"] = roles
                 state["roles_delivered"] = False
@@ -332,7 +394,6 @@ def on_pre_tool(payload):
         save_state(state)
         emit({"permission": "allow"})
         return
-    # 路径拦不住「不读就写」。把角色全文放进这次拒绝，并放开后面的工具，角色才进得了回答。
     state["pending_roles"] = []
     state["roles_delivered"] = True
     save_state(state)
@@ -342,6 +403,56 @@ def on_pre_tool(payload):
     })
 
 
+def on_post_tool(payload):
+    """本轮首次工具调用完成时，按当轮提问精准召回三层记忆注入上下文，并记录召回 ID 待下轮验真。"""
+    sid = session_id(payload) or current_id()
+    if not sid:
+        emit({})
+        return
+    state = load_state(sid)
+    if state.get("turn_injected") or not state.get("prompts"):
+        emit({})
+        return
+    latest_prompt = state["prompts"][-1]
+    if len(latest_prompt) < 2:
+        state["turn_injected"] = True
+        save_state(state)
+        emit({})
+        return
+    inp = payload.get("tool_input") or payload.get("input") or {}
+    cmd_str = inp.get("command", "") if isinstance(inp, dict) else str(inp)
+    already_manual_ctx = ("client.py" in cmd_str and "context" in cmd_str)
+    try:
+        if BRAIN not in sys.path:
+            sys.path.insert(0, BRAIN)
+        import client as brain_client
+
+        built = brain_client.build_full_context(
+            latest_prompt[:240],
+            limit=5,
+            xerj_limit=3,
+            hindsight_limit=3,
+        )
+        state["turn_injected"] = True
+        state["recalled_ids"] = built.get("memory_ids") or []
+        state["routed_skills"] = built.get("skills") or []
+        state["feedback_settled"] = False
+        save_state(state)
+        log("turn_inject: prompt=%s ids=%s manual=%s" % (
+            latest_prompt[:28], state["recalled_ids"][:6], already_manual_ctx
+        ))
+        if already_manual_ctx:
+            emit({})
+            return
+        emit({"additional_context": built["text"].strip()})
+        return
+    except Exception as exc:
+        state["turn_injected"] = True
+        save_state(state)
+        log("turn_inject skip: %s" % exc)
+        emit({})
+
+
 def on_response(payload):
     sid = session_id(payload) or current_id() or "session"
     text = payload.get("text") or ""
@@ -349,12 +460,12 @@ def on_response(payload):
         state = load_state(sid)
         state["responses"].append(clip(text, 1500))
         state["responses"] = state["responses"][-30:]
+        state["turn_responded"] = True
         save_state(state)
     emit({})
 
 
 def role_followup(state, payload):
-    """一个工具都没调用就结束时，把角色全文补进下一条消息。只补一次。"""
     if state.get("roles_delivered"):
         return ""
     pending = [path for path in (state.get("pending_roles") or []) if os.path.isfile(path)]
@@ -393,12 +504,13 @@ def on_stop(payload):
             "session_id": sid,
             "prompts": state["prompts"],
             "responses": state["responses"],
+            "auto_distill": False,
         }, timeout=15)
     except Exception as exc:
         log("stop failed: " + str(exc))
-    # SessionCase 整理器：失败不阻断
     try:
-        sys.path.insert(0, BRAIN)
+        if BRAIN not in sys.path:
+            sys.path.insert(0, BRAIN)
         import session_case  # noqa: E402
         runtime = "ssh_remote" if os.name != "nt" and os.path.isdir("/opt/brain") else "local_cursor"
         result, _case = session_case.organize_and_publish(state, runtime=runtime)
@@ -407,7 +519,7 @@ def on_stop(payload):
             "case_id": result.get("case_id"),
             "status": result.get("status"),
             "completeness": result.get("completeness"),
-            "written": len(result.get("written") or []),
+            "written": [w.get("kind") + ":" + (w.get("title") or "")[:24] for w in (result.get("written") or [])],
         }, ensure_ascii=False))
     except Exception as exc:
         log("session_case failed: " + str(exc))
@@ -424,6 +536,8 @@ def main():
             on_prompt(payload)
         elif event == "preTool":
             on_pre_tool(payload)
+        elif event == "postTool":
+            on_post_tool(payload)
         elif event == "response":
             on_response(payload)
         elif event == "stop":

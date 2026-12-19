@@ -197,9 +197,24 @@ def main():
     log("hindsight VPS watcher start pid=%s" % os.getpid())
     ensure_task()
     misses = 0
+    last_sync = 0.0
+    sync_interval = int(os.environ.get("BRAIN_HINDSIGHT_SYNC_SEC", "1800"))
     while True:
         if healthy():
             misses = 0
+            now = time.time()
+            if now - last_sync >= sync_interval:
+                last_sync = now
+                try:
+                    if ROOT not in sys.path:
+                        sys.path.insert(0, ROOT)
+                    import hindsight_sidecar as hs
+
+                    hs.write_env_file(hs.DEFAULT_HS, hs.BANK_ID, mirror="1")
+                    pack = hs.sync_from_brain(limit=15, incremental=True, async_mode=True)
+                    log("periodic hindsight sync retained=%s cursor=%s" % (pack.get("retained"), pack.get("cursor")))
+                except Exception as exc:
+                    log("periodic hindsight sync skip: %s" % exc)
             time.sleep(30)
             continue
         misses += 1

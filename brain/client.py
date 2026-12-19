@@ -162,10 +162,12 @@ def merge_context_text(brain_text, task, xerj_hits, brain_memories=None):
     return text
 
 
-def maybe_mirror_hindsight(title, body, kind="", source=""):
-    """Optional retain into Hindsight after brain remember. Off by default."""
-    if os.environ.get("BRAIN_HINDSIGHT_MIRROR", "").strip().lower() not in (
-        "1", "true", "yes", "on",
+def maybe_mirror_hindsight(title, body, kind="", source="", mem_id=None):
+    """Async mirror high-signal memories into Hindsight after brain remember."""
+    if kind == "episode":
+        return
+    if os.environ.get("BRAIN_HINDSIGHT_MIRROR", "1").strip().lower() in (
+        "0", "false", "no", "off",
     ):
         return
     if not hindsight_enabled():
@@ -173,13 +175,16 @@ def maybe_mirror_hindsight(title, body, kind="", source=""):
     try:
         import hindsight_sidecar as hs
 
-        content = "%s\n%s" % (title or "", body or "")
+        content = "[%s] %s\n%s" % (kind or "fact", title or "", (body or "")[:1200])
+        doc_id = ("brain-%s" % mem_id) if mem_id else None
         hs.retain(
             content.strip(),
             context="kind=%s source=%s" % (kind or "", source or ""),
             base_url=HINDSIGHT_URL,
             bank_id=HINDSIGHT_BANK,
-            metadata={"kind": kind, "source": source, "mirrored_from": "brain"},
+            document_id=doc_id,
+            metadata={"kind": kind, "source": source, "mirrored_from": "brain", "brain_id": mem_id},
+            async_mode=True,
         )
     except Exception as exc:
         sys.stderr.write("hindsight mirror skip: %s\n" % exc)
@@ -298,7 +303,7 @@ def cmd_remember(args):
     saved = request("POST", "/v1/remember", body=payload)
     print(json.dumps(saved, ensure_ascii=False, indent=2))
     maybe_mirror_hindsight(
-        args.title, args.body, kind=args.kind, source=args.source or ""
+        args.title, args.body, kind=args.kind, source=args.source or "", mem_id=(saved or {}).get("id")
     )
 
 
@@ -309,31 +314,46 @@ def cmd_recall(args):
     print(json.dumps(request("GET", "/v1/recall", query=query), ensure_ascii=False, indent=2))
 
 
-def cmd_context(args):
-    pack = request("GET", "/v1/context", query={"task": args.task, "limit": str(args.limit)})
+def build_full_context(
+    task,
+    limit=5,
+    xerj_url="",
+    xerj_limit=4,
+    xerj_prefix="",
+    hindsight_url="",
+    hindsight_limit=4,
+    hindsight_bank="",
+    hindsight_budget="low",
+):
+    """Fetch main brain + XERJ + Hindsight context; return {text, memory_ids, skills}."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    pack = request("GET", "/v1/context", query={"task": task, "limit": str(limit)})
     text = pack.get("text", "")
     memories = pack.get("memories") or []
-    xerj_url = (getattr(args, "xerj_url", None) or "").strip() or XERJ_URL
-    if xerj_enabled(xerj_url):
+    routed_hands = ((pack.get("route") or {}).get("hands")) or []
+    x_url = (xerj_url or "").strip() or XERJ_URL
+    if task and xerj_enabled(x_url):
         hits = xerj_search_hits(
-            args.task,
-            limit=getattr(args, "xerj_limit", 5) or 5,
-            xerj_url=xerj_url,
-            prefix=getattr(args, "xerj_prefix", None) or XERJ_PREFIX,
+            task,
+            limit=xerj_limit or 4,
+            xerj_url=x_url,
+            prefix=xerj_prefix or XERJ_PREFIX,
         )
         if hits:
-            text = merge_context_text(text, args.task, hits, memories)
-    hs_url = (getattr(args, "hindsight_url", None) or "").strip() or HINDSIGHT_URL
-    if hindsight_enabled(hs_url):
+            text = merge_context_text(text, task, hits, memories)
+    h_url = (hindsight_url or "").strip() or HINDSIGHT_URL
+    if task and hindsight_enabled(h_url):
         try:
             import hindsight_sidecar as hs
 
             hs_hits = hs.recall_hits(
-                args.task,
-                limit=getattr(args, "hindsight_limit", 5) or 5,
-                base_url=hs_url,
-                bank_id=getattr(args, "hindsight_bank", None) or HINDSIGHT_BANK,
-                budget=getattr(args, "hindsight_budget", None) or "low",
+                task,
+                limit=hindsight_limit or 4,
+                base_url=h_url,
+                bank_id=hindsight_bank or HINDSIGHT_BANK,
+                budget=hindsight_budget or "low",
             )
             if hs_hits:
                 text = merge_sidecar_hits(
@@ -341,7 +361,28 @@ def cmd_context(args):
                 )
         except Exception as exc:
             sys.stderr.write("hindsight recall skip: %s\n" % exc)
-    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    mem_ids = [m["id"] for m in memories if m.get("id") and m.get("kind") != "episode"]
+    skills = [h["name"] for h in routed_hands if h.get("name")]
+    return {
+        "text": text if text.endswith("\n") else text + "\n",
+        "memory_ids": mem_ids,
+        "skills": skills,
+    }
+
+
+def cmd_context(args):
+    built = build_full_context(
+        args.task,
+        limit=args.limit,
+        xerj_url=getattr(args, "xerj_url", ""),
+        xerj_limit=getattr(args, "xerj_limit", 5) or 5,
+        xerj_prefix=getattr(args, "xerj_prefix", ""),
+        hindsight_url=getattr(args, "hindsight_url", ""),
+        hindsight_limit=getattr(args, "hindsight_limit", 5) or 5,
+        hindsight_bank=getattr(args, "hindsight_bank", ""),
+        hindsight_budget=getattr(args, "hindsight_budget", "low") or "low",
+    )
+    sys.stdout.write(built["text"])
 
 
 def cmd_route(args):
@@ -364,6 +405,36 @@ def cmd_success(args):
 
 def cmd_reindex(_args):
     print(json.dumps(request("POST", "/v1/reindex", body={}), ensure_ascii=False, indent=2))
+
+
+def cmd_feedback(args):
+    ids = [int(x.strip()) for x in (args.ids or "").split(",") if x.strip().isdigit()]
+    skills = [s.strip() for s in (args.skills or "").split(",") if s.strip()]
+    pack = request("POST", "/v1/feedback", body={
+        "memory_ids": ids,
+        "outcome": args.outcome,
+        "skills": skills,
+    })
+    print(json.dumps(pack, ensure_ascii=False, indent=2))
+
+
+def cmd_distill(args):
+    pack = request("POST", "/v1/distill", body={
+        "prompt": args.prompt,
+        "reply": args.reply,
+        "persist": not args.dry_run,
+    })
+    saved = (pack or {}).get("saved")
+    if saved:
+        maybe_mirror_hindsight(
+            saved.get("title"), saved.get("body"), kind=saved.get("kind"),
+            source=saved.get("source") or "", mem_id=saved.get("id"),
+        )
+    print(json.dumps(pack, ensure_ascii=False, indent=2))
+
+
+def cmd_evo_stats(_args):
+    print(json.dumps(request("GET", "/v1/evo_stats"), ensure_ascii=False, indent=2))
 
 
 def main():
@@ -420,6 +491,17 @@ def main():
     p_ok.add_argument("name")
 
     sub.add_parser("reindex")
+    sub.add_parser("evo-stats")
+
+    p_fb = sub.add_parser("feedback")
+    p_fb.add_argument("--outcome", required=True, choices=["helpful", "harmful"])
+    p_fb.add_argument("--ids", default="", help="Comma-separated memory ids")
+    p_fb.add_argument("--skills", default="", help="Comma-separated skill names")
+
+    p_ds = sub.add_parser("distill")
+    p_ds.add_argument("--prompt", required=True)
+    p_ds.add_argument("--reply", required=True)
+    p_ds.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args()
     {
@@ -431,6 +513,9 @@ def main():
         "skill": cmd_skill,
         "success": cmd_success,
         "reindex": cmd_reindex,
+        "feedback": cmd_feedback,
+        "distill": cmd_distill,
+        "evo-stats": cmd_evo_stats,
     }[args.cmd](args)
 
 
