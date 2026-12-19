@@ -13,6 +13,7 @@ import math
 import os
 import sqlite3
 import struct
+import sys
 import time
 from datetime import datetime
 
@@ -43,6 +44,12 @@ KINDS = (
     "file_touch",
     "route",
 )
+
+# 结论类：同类型同标题即同一条，后写覆盖先写（纠错语义）。
+TITLE_KEYED_KINDS = ("common_sense", "fact", "decision", "preference", "pitfall", "skill")
+# 会话逐轮蒸馏共用开场问题当标题，正文是各轮不同结论，只合并正文完全相同的。
+SESSION_SOURCE_PREFIXES = ("session:", "session_case:", "distill:")
+SESSION_SOURCE_SQL = " AND ".join("source NOT LIKE '%s%%'" % p for p in SESSION_SOURCE_PREFIXES)
 
 # 同一类说法反复出现，就沉淀成固定抉择。hits 到阈值后会话开头直接给出，不再重比。
 HABIT_CUES = (
@@ -555,6 +562,50 @@ def record_session(conn, payload):
     }
 
 
+def title_keyed(kind, source):
+    return kind in TITLE_KEYED_KINDS and not (source or "").startswith(SESSION_SOURCE_PREFIXES)
+
+
+def dedupe_memories(conn, apply=False):
+    """按 remember 的去重规则清理历史重复，保留最新写入的一条。默认只统计。"""
+    rows = conn.execute(
+        "SELECT id, kind, title, body, source, salience FROM memories ORDER BY id DESC"
+    ).fetchall()
+    groups = {}
+    for row in rows:
+        if title_keyed(row["kind"], row["source"]):
+            key = (row["kind"], row["title"])
+        else:
+            key = (row["kind"], row["title"], row["body"])
+        groups.setdefault(key, []).append(row)
+    removed = []
+    keeps = []
+    by_kind = {}
+    for items in groups.values():
+        if len(items) < 2:
+            continue
+        keeps.append((max(item["salience"] for item in items), items[0]["id"]))
+        stale = [item["id"] for item in items[1:]]
+        removed.extend(stale)
+        by_kind[items[0]["kind"]] = by_kind.get(items[0]["kind"], 0) + len(stale)
+    if apply and removed:
+        for top, mid in keeps:
+            conn.execute("UPDATE memories SET salience=? WHERE id=?", (top, mid))
+        for start in range(0, len(removed), 500):
+            chunk = removed[start:start + 500]
+            conn.execute(
+                "DELETE FROM memories WHERE id IN (%s)" % ",".join("?" for _ in chunk), chunk
+            )
+        conn.commit()
+    return {
+        "apply": apply,
+        "total_before": len(rows),
+        "groups": len(keeps),
+        "removed": len(removed),
+        "by_kind": by_kind,
+    }
+
+
 def remember(conn, payload):
     kind = (payload.get("kind") or "fact").strip()
     if kind not in KINDS:
@@ -567,6 +618,34 @@ def remember(conn, payload):
     tags = (payload.get("tags") or "").strip()
     salience = float(payload.get("salience") or 1.0)
     ts = now_iso()
+    if title_keyed(kind, source):
+        rows = conn.execute(
+            "SELECT id, salience FROM memories WHERE kind=? AND title=? AND "
+            + SESSION_SOURCE_SQL + " ORDER BY id DESC",
+            (kind, title),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, salience FROM memories WHERE kind=? AND title=? AND body=? ORDER BY id DESC",
+            (kind, title, body),
+        ).fetchall()
+    if rows:
+        keep = rows[0]["id"]
+        top = max([salience] + [r["salience"] for r in rows])
+        conn.execute(
+            "UPDATE memories SET body=?, source=?, tags=?, salience=?, updated_at=? WHERE id=?",
+            (body, source, tags, top, ts, keep),
+        )
+        stale = [r["id"] for r in rows[1:]]
+        if stale:
+            conn.execute(
+                "DELETE FROM memories WHERE id IN (%s)" % ",".join("?" for _ in stale), stale
+            )
+        conn.commit()
+        index_one(conn, keep, title, body)
+        saved = row_mem(conn.execute("SELECT * FROM memories WHERE id=?", (keep,)).fetchone())
+        saved["dedup"] = {"kept": keep, "removed": len(stale)}
+        return saved
     cur = conn.execute(
         "INSERT INTO memories(kind, title, body, source, tags, salience, created_at, updated_at) "
         "VALUES (?,?,?,?,?,?,?,?)",
@@ -864,4 +943,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "dedupe":
+        db = connect()
+        try:
+            print(json.dumps(dedupe_memories(db, apply="--apply" in sys.argv), ensure_ascii=False))
+        finally:
+            db.close()
+    else:
+        main()

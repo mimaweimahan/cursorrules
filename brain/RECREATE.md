@@ -305,6 +305,16 @@ python C:\benji\brain\sync_cursorrules.py ensure-task
 
 ---
 
+### 记忆去重（2026-12-19 起）
+
+`server.py` 写入时自动去重：常识/事实/决策/偏好/坑/技能同类型同标题直接覆盖旧条；来源为 `session:` / `session_case:` / `distill:` 的会话蒸馏只合并正文完全相同的。历史重复清理（先备份，默认只统计）：
+
+```bash
+cd /opt/brain && BRAIN_DB=/var/lib/brain/brain.db python3 server.py dedupe          # 预演
+cd /opt/brain && BRAIN_DB=/var/lib/brain/brain.db python3 server.py dedupe --apply  # 执行
+curl -s -X POST http://127.0.0.1:18099/v1/reindex -d '{}'                            # 重建向量
+```
+
 ## 5. 硬约束（复刻时不要踩）
 
 1. **禁止**本机 `server.py` / 启用 `BenjiBrain` 当第二主库  
